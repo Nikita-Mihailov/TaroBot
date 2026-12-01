@@ -14,7 +14,6 @@ from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from gigachat import GigaChat
-
 from gigachat.models import Chat, Messages, MessagesRole
 
 load_dotenv()
@@ -25,8 +24,6 @@ SELLER_NAME = os.getenv("SELLER_NAME", "[ВАШЕ_ИМЯ]")
 SELLER_INN = os.getenv("SELLER_INN", "[ВАШ_ИНН]")
 SUPPORT_CONTACT = os.getenv("SUPPORT_CONTACT", "@[ВАШ_КОНТАКТ]")
 PRICE_RUB = 50
-
-
 # =============================================================
 
 
@@ -159,7 +156,7 @@ async def create_yookassa_payment(amount_rub: float, description: str, user_id: 
                 "amount": {"value": f"{amount_rub:.2f}", "currency": "RUB"},
                 "confirmation": {
                     "type": "redirect",
-                    "return_url": "https://t.me/MagicalTaroAgent"  # ЗАМЕНИТЕ НА ВАШЕГО БОТА!
+                    "return_url": "https://t.me/your_bot_username"  # ЗАМЕНИТЕ НА ВАШЕГО БОТА!
                 },
                 "capture": True,
                 "description": description,
@@ -190,8 +187,6 @@ async def check_yookassa_payment(payment_id: str) -> bool:
             data = response.json()
             return data.get("status") == "succeeded"
         return False
-
-
 # ==========================================================
 
 
@@ -203,6 +198,9 @@ class TarotStates(StatesGroup):
 # --- КОМАНДА /start ---
 @router.message(Command("start"))
 async def cmd_start(message: Message):
+    # ЛОГ: Новый визит
+    logging.info(f"👤 [START] Пользователь {message.from_user.id} (@{message.from_user.username}) запустил бота")
+
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=f"🔮 Сделать расклад ({PRICE_RUB} ₽)", callback_data="pay_tarot")],
         [InlineKeyboardButton(text="📄 Условия и контакты", callback_data="info_terms")]
@@ -250,6 +248,7 @@ async def send_invoice(callback: CallbackQuery, state: FSMContext):
     admin_ids = [id.strip() for id in admin_ids_str.split(",") if id.strip()]
 
     if str(user_id) in admin_ids:
+        logging.info(f"👑 [ADMIN] Администратор {user_id} запросил расклад без оплаты")
         await callback.message.answer("👑 Вы вошли как администратор. Оплата не требуется.\nНапишите свой вопрос:")
         await state.set_state(TarotStates.waiting_for_question)
         await callback.answer()
@@ -265,12 +264,14 @@ async def send_invoice(callback: CallbackQuery, state: FSMContext):
             cursor.execute("UPDATE users SET free_readings_used = 1 WHERE user_id = ?", (user_id,))
         db.commit()
 
+        logging.info(f"🎁 [FREE] Пользователь {user_id} получил бесплатный расклад")
         await callback.message.answer("🎁 У вас есть 1 бесплатный пробный расклад!\nНапишите свой вопрос:")
         await state.set_state(TarotStates.waiting_for_question)
         await callback.answer()
         return
 
     # ==================== ОПЛАТА ЧЕРЕЗ ЮKASSA ====================
+    logging.info(f"💳 [PAY_CLICK] Пользователь {user_id} инициировал оплату")
     try:
         pay_url, payment_id = await create_yookassa_payment(
             amount_rub=PRICE_RUB,
@@ -278,6 +279,7 @@ async def send_invoice(callback: CallbackQuery, state: FSMContext):
             user_id=user_id
         )
 
+        logging.info(f"✅ [PAY_CREATED] Пользователь {user_id}, payment_id: {payment_id}")
         await state.update_data(payment_id=payment_id)
 
         pay_kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -292,7 +294,7 @@ async def send_invoice(callback: CallbackQuery, state: FSMContext):
             reply_markup=pay_kb
         )
     except Exception as e:
-        logging.error(f"Ошибка создания платежа: {e}")
+        logging.error(f"❌ [PAY_ERROR] Ошибка создания платежа у {user_id}: {e}")
         await callback.message.answer(
             "Не удалось создать платёж. Попробуйте позже или свяжитесь с поддержкой."
         )
@@ -309,6 +311,7 @@ async def check_payment_callback(callback: CallbackQuery, state: FSMContext):
     user_id = callback.from_user.id
 
     if not payment_id:
+        logging.warning(f"⚠️ [PAY_CHECK] Пользователь {user_id} нажал проверку, но платежа нет")
         await callback.answer("Нет активного платежа. Нажмите кнопку оплаты.", show_alert=True)
         return
 
@@ -317,20 +320,22 @@ async def check_payment_callback(callback: CallbackQuery, state: FSMContext):
     try:
         is_paid = await check_yookassa_payment(payment_id)
         if is_paid:
-            # Обновляем БД (помечаем, что расклад оплачен)
             cursor.execute("UPDATE users SET free_readings_used = 2 WHERE user_id = ?", (user_id,))
             db.commit()
+
+            logging.info(f"💰 [PAID] Пользователь {user_id} успешно оплатил! payment_id: {payment_id}")
 
             await callback.message.edit_text(
                 "✨ Оплата успешно получена! Напиши свой вопрос, и я сделаю для тебя расклад."
             )
             await state.set_state(TarotStates.waiting_for_question)
         else:
+            logging.info(f"⏳ [PAY_PENDING] Пользователь {user_id} проверяет, но оплата ещё не прошла")
             await callback.message.answer(
                 "❌ Оплата ещё не поступила. Если вы только что оплатили, подождите 10-15 секунд и попробуйте снова."
             )
     except Exception as e:
-        logging.error(f"Ошибка проверки платежа: {e}")
+        logging.error(f"❌ [PAY_CHECK_ERROR] Ошибка проверки платежа у {user_id}: {e}")
         await callback.message.answer("Ошибка при проверке платежа. Попробуйте позже.")
 
 
@@ -348,12 +353,14 @@ async def on_successful_payment(message: Message, state: FSMContext):
 async def process_tarot_ai(message: Message, state: FSMContext):
     user_data = await state.get_data()
     charge_id = user_data.get("payment_charge_id")
+    user_id = message.from_user.id
 
     user_question = message.text
 
     is_valid, error_message = is_valid_question(user_question)
 
     if not is_valid:
+        logging.info(f"🚫 [INVALID_Q] Пользователь {user_id} задал невалидный вопрос: {user_question[:50]}...")
         await state.clear()
         await message.answer(f"{error_message}\n\nПопробуйте задать другой вопрос.")
         kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -369,9 +376,11 @@ async def process_tarot_ai(message: Message, state: FSMContext):
         with open("cards.json", "r", encoding="utf-8") as f:
             tarot_data = json.load(f)
     except FileNotFoundError:
+        logging.error("❌ [FILE_ERROR] cards.json не найден")
         await message.answer("Ошибка: файл cards.json не найден.")
         return
     except Exception as e:
+        logging.error(f"❌ [FILE_ERROR] Ошибка чтения cards.json: {e}")
         await message.answer(f"Ошибка чтения файла: {e}")
         return
 
@@ -379,7 +388,8 @@ async def process_tarot_ai(message: Message, state: FSMContext):
 
     cards_text = ""
     for card in selected_cards:
-        position = random.choices(["прямое", "перевернутое"], weights=[90, 10])[0]
+        # Вероятность перевернутой карты = 15%
+        position = random.choices(["прямое", "перевернутое"], weights=[85, 15])[0]
         meaning = card['normal'] if position == "прямое" else card['reversed']
 
         original_name = re.sub(r'[^\x00-\x7F]+', '', card['name']).strip()
@@ -429,6 +439,7 @@ async def process_tarot_ai(message: Message, state: FSMContext):
         tarot_text = response.choices[0].message.content
 
         if "Я не могу делать расклад на эту тему" in tarot_text:
+            logging.info(f"🚫 [AI_REFUSED] ИИ отказался делать расклад для {user_id}")
             await message.answer("Извини, но на этот вопрос карты отвечать отказываются.")
             kb = InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(text=f"🔮 Сделать расклад ({PRICE_RUB} ₽)", callback_data="pay_tarot")]
@@ -445,12 +456,12 @@ async def process_tarot_ai(message: Message, state: FSMContext):
             text3 = data.get("card3", "Толкование скрыто духами.")
             conclusion_text = data.get("conclusion", "Карты дают общий совет, прислушайтесь к своей интуиции.")
         except json.JSONDecodeError:
-            logging.error(f"Ошибка парсинга JSON. Ответ ИИ: {tarot_text}")
+            logging.error(f"❌ [JSON_ERROR] Не удалось распарсить ответ ИИ для {user_id}. Ответ: {tarot_text}")
             text1 = text2 = text3 = "Толкование скрыто духами."
             conclusion_text = "Произошла ошибка при чтении карт. Попробуйте еще раз."
 
     except Exception as e:
-        logging.error(f"Ошибка GigaChat: {e}", exc_info=True)
+        logging.error(f"❌ [AI_ERROR] Ошибка GigaChat для {user_id}: {e}", exc_info=True)
         await message.answer("Ой, духи сегодня молчат, произошла ошибка при генерации расклада.")
         return
 
@@ -479,7 +490,7 @@ async def process_tarot_ai(message: Message, state: FSMContext):
                 photo = FSInputFile(image_path)
                 await message.answer_photo(photo=photo, caption=caption)
             except Exception as e:
-                logging.error(f"Не удалось отправить картинку {image_path}: {e}")
+                logging.error(f"❌ [IMAGE_ERROR] Не удалось отправить картинку {image_path}: {e}")
                 await message.answer(caption)
         else:
             await message.answer(caption)
@@ -489,8 +500,11 @@ async def process_tarot_ai(message: Message, state: FSMContext):
             [InlineKeyboardButton(text=f"🔮 Сделать еще расклад ({PRICE_RUB} ₽)", callback_data="pay_tarot")]
         ])
         await message.answer(f"✨ Общий вывод:\n\n{conclusion_text}", reply_markup=kb)
+
+        # ЛОГ: Успешный расклад
+        logging.info(f"✨ [SUCCESS] Пользователь {user_id} успешно получил расклад")
     except Exception as e:
-        logging.error(f"Не удалось отправить сообщение в Telegram (сеть): {e}")
+        logging.error(f"❌ [SEND_ERROR] Не удалось отправить сообщение в Telegram (сеть): {e}")
 
 
 # --- ЗАЩИТНЫЙ ОБРАБОТЧИК ---
@@ -505,4 +519,4 @@ async def unknown_message(message: Message):
             reply_markup=kb
         )
     except Exception as e:
-        logging.error(f"Не удалось отправить сообщение в unknown_message: {e}")
+        logging.error(f"❌ [SEND_ERROR] Не удалось отправить сообщение в unknown_message: {e}")
