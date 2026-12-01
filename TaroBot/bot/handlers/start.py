@@ -4,6 +4,8 @@ import random
 import logging
 import sqlite3
 import re
+import uuid
+import httpx
 
 from dotenv import load_dotenv
 from aiogram import F, Router
@@ -12,8 +14,8 @@ from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from gigachat import GigaChat
+
 from gigachat.models import Chat, Messages, MessagesRole
-from TaroBot.main import create_yookassa_payment
 
 load_dotenv()
 router = Router()
@@ -30,7 +32,6 @@ PRICE_RUB = 50
 
 # --- ФУНКЦИЯ ДЛЯ ЗАГЛАВНОЙ БУКВЫ ---
 def capitalize_first_letter(text: str) -> str:
-    """Делает первую букву первого слова заглавной, если только это не аббревиатура."""
     if not text:
         return text
     text = text.strip()
@@ -89,7 +90,6 @@ TAROT_NAMES_RU = {
 }
 
 # --- ИНИЦИАЛИЗАЦИЯ БАЗЫ ДАННЫХ ---
-# (Оставил проверку на DATA_DIR для сохранности базы на хостинге, как было в прошлой версии)
 DATA_DIR = os.getenv("DATA_DIR", ".")
 DB_PATH = os.path.join(DATA_DIR, "users.db")
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
@@ -137,15 +137,62 @@ def is_valid_question(text: str) -> tuple[bool, str]:
     return True, ""
 
 
-# --- ФУНКЦИЯ ВОЗВРАТА СРЕДСТВ (ЮKassa) ---
-async def process_refund(message: Message, payment_id: str | None, reason_text: str):
-    if payment_id:
-        logging.info(f"Запрошен возврат по платежу {payment_id}: {reason_text}")
-        await message.answer(
-            f"{reason_text}\n\nСредства будут возвращены на вашу карту в течение 1-3 рабочих дней."
+# ==================== ФУНКЦИИ ДЛЯ ЮKASSA ====================
+async def create_yookassa_payment(amount_rub: float, description: str, user_id: int) -> tuple[str, str]:
+    shop_id = os.getenv("YOOKASSA_SHOP_ID")
+    secret_key = os.getenv("YOOKASSA_SECRET_KEY")
+
+    if not shop_id or not secret_key:
+        raise ValueError("Не заданы YOOKASSA_SHOP_ID или YOOKASSA_SECRET_KEY в .env")
+
+    idempotence_key = str(uuid.uuid4())
+
+    async with httpx.AsyncClient() as client:
+        response = await client.post(
+            "https://api.yookassa.ru/v3/payments",
+            auth=(shop_id, secret_key),
+            headers={
+                "Idempotence-Key": idempotence_key,
+                "Content-Type": "application/json"
+            },
+            json={
+                "amount": {"value": f"{amount_rub:.2f}", "currency": "RUB"},
+                "confirmation": {
+                    "type": "redirect",
+                    "return_url": "https://t.me/MagicalTaroAgent"  # ЗАМЕНИТЕ НА ВАШЕГО БОТА!
+                },
+                "capture": True,
+                "description": description,
+                "metadata": {"user_id": str(user_id)}
+            },
+            timeout=10.0
         )
-    else:
-        await message.answer(f"{reason_text}\n\nПопробуйте задать другой вопрос.")
+
+        data = response.json()
+        if response.status_code == 200:
+            return data["confirmation"]["confirmation_url"], data["id"]
+        else:
+            logging.error(f"ЮKassa Error: {data}")
+            raise Exception(f"Ошибка ЮKassa: {data}")
+
+
+async def check_yookassa_payment(payment_id: str) -> bool:
+    shop_id = os.getenv("YOOKASSA_SHOP_ID")
+    secret_key = os.getenv("YOOKASSA_SECRET_KEY")
+
+    async with httpx.AsyncClient() as client:
+        response = await client.get(
+            f"https://api.yookassa.ru/v3/payments/{payment_id}",
+            auth=(shop_id, secret_key),
+            timeout=10.0
+        )
+        if response.status_code == 200:
+            data = response.json()
+            return data.get("status") == "succeeded"
+        return False
+
+
+# ==========================================================
 
 
 # Состояния
@@ -225,19 +272,14 @@ async def send_invoice(callback: CallbackQuery, state: FSMContext):
 
     # ==================== ОПЛАТА ЧЕРЕЗ ЮKASSA ====================
     try:
-        # Импортируем функцию из main (если структура позволяет, или используем относительный импорт)
-
-
         pay_url, payment_id = await create_yookassa_payment(
             amount_rub=PRICE_RUB,
             description="Расклад Таро на 3 карты",
             user_id=user_id
         )
 
-        # Сохраняем payment_id в состояние пользователя
         await state.update_data(payment_id=payment_id)
 
-        # Отправляем кнопку с ссылкой на оплату и кнопку проверки
         pay_kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="💳 Перейти к оплате", url=pay_url)],
             [InlineKeyboardButton(text="🔄 Проверить оплату", callback_data="check_payment")]
@@ -256,8 +298,43 @@ async def send_invoice(callback: CallbackQuery, state: FSMContext):
         )
     # =============================================================
 
+    await callback.answer()
 
-# --- ОБРАБОТЧИК УСПЕШНОЙ ОПЛАТЫ ---
+
+# --- ПРОВЕРКА ОПЛАТЫ ---
+@router.callback_query(F.data == "check_payment")
+async def check_payment_callback(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    payment_id = data.get("payment_id")
+    user_id = callback.from_user.id
+
+    if not payment_id:
+        await callback.answer("Нет активного платежа. Нажмите кнопку оплаты.", show_alert=True)
+        return
+
+    await callback.answer("Проверяем оплату...")
+
+    try:
+        is_paid = await check_yookassa_payment(payment_id)
+        if is_paid:
+            # Обновляем БД (помечаем, что расклад оплачен)
+            cursor.execute("UPDATE users SET free_readings_used = 2 WHERE user_id = ?", (user_id,))
+            db.commit()
+
+            await callback.message.edit_text(
+                "✨ Оплата успешно получена! Напиши свой вопрос, и я сделаю для тебя расклад."
+            )
+            await state.set_state(TarotStates.waiting_for_question)
+        else:
+            await callback.message.answer(
+                "❌ Оплата ещё не поступила. Если вы только что оплатили, подождите 10-15 секунд и попробуйте снова."
+            )
+    except Exception as e:
+        logging.error(f"Ошибка проверки платежа: {e}")
+        await callback.message.answer("Ошибка при проверке платежа. Попробуйте позже.")
+
+
+# --- ОБРАБОТЧИК УСПЕШНОЙ ОПЛАТЫ (СТАРЫЙ, ОСТАВЛЕН ДЛЯ СОВМЕСТИМОСТИ) ---
 @router.message(F.successful_payment)
 async def on_successful_payment(message: Message, state: FSMContext):
     payment = message.successful_payment
@@ -278,8 +355,7 @@ async def process_tarot_ai(message: Message, state: FSMContext):
 
     if not is_valid:
         await state.clear()
-        await process_refund(message, charge_id, error_message)
-
+        await message.answer(f"{error_message}\n\nПопробуйте задать другой вопрос.")
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text=f"🔮 Сделать расклад ({PRICE_RUB} ₽)", callback_data="pay_tarot")]
         ])
@@ -289,7 +365,6 @@ async def process_tarot_ai(message: Message, state: FSMContext):
     await state.clear()
     await message.answer("🔮 Тасую колоду и общаюсь с духами...")
 
-    # === ВОЗВРАЩЕН СТАРЫЙ ПУТЬ К ФАЙЛУ ===
     try:
         with open("cards.json", "r", encoding="utf-8") as f:
             tarot_data = json.load(f)
@@ -299,7 +374,6 @@ async def process_tarot_ai(message: Message, state: FSMContext):
     except Exception as e:
         await message.answer(f"Ошибка чтения файла: {e}")
         return
-    # ======================================
 
     selected_cards = random.sample(tarot_data, 3)
 
@@ -355,17 +429,15 @@ async def process_tarot_ai(message: Message, state: FSMContext):
         tarot_text = response.choices[0].message.content
 
         if "Я не могу делать расклад на эту тему" in tarot_text:
-            await process_refund(message, charge_id, "Извини, но на этот вопрос карты отвечать отказываются.")
+            await message.answer("Извини, но на этот вопрос карты отвечать отказываются.")
             kb = InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(text=f"🔮 Сделать расклад ({PRICE_RUB} ₽)", callback_data="pay_tarot")]
             ])
             await message.answer("Попробуем еще раз?", reply_markup=kb)
             return
 
-            # Убираем возможные маркеры форматирования markdown, если ИИ их добавил
         clean_text = tarot_text.replace("```json", "").replace("```", "").strip()
 
-        # Пытаемся распарсить JSON
         try:
             data = json.loads(clean_text)
             text1 = data.get("card1", "Толкование скрыто духами.")
@@ -373,14 +445,13 @@ async def process_tarot_ai(message: Message, state: FSMContext):
             text3 = data.get("card3", "Толкование скрыто духами.")
             conclusion_text = data.get("conclusion", "Карты дают общий совет, прислушайтесь к своей интуиции.")
         except json.JSONDecodeError:
-            # Если ИИ все равно сломался и выдал не JSON, используем аварийный парсинг
             logging.error(f"Ошибка парсинга JSON. Ответ ИИ: {tarot_text}")
             text1 = text2 = text3 = "Толкование скрыто духами."
             conclusion_text = "Произошла ошибка при чтении карт. Попробуйте еще раз."
 
     except Exception as e:
         logging.error(f"Ошибка GigaChat: {e}", exc_info=True)
-        await process_refund(message, charge_id, "Ой, духи сегодня молчат, произошла ошибка при генерации расклада.")
+        await message.answer("Ой, духи сегодня молчат, произошла ошибка при генерации расклада.")
         return
 
     text1 = capitalize_first_letter(text1)
@@ -403,7 +474,6 @@ async def process_tarot_ai(message: Message, state: FSMContext):
             caption = caption[:1020] + "..."
 
         if image_name:
-            # === ВОЗВРАЩЕН СТАРЫЙ ПУТЬ К КАРТИНКАМ ===
             image_path = f"SimpleTarotPng/{image_name}"
             try:
                 photo = FSInputFile(image_path)
