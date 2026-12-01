@@ -13,6 +13,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from gigachat import GigaChat
 from gigachat.models import Chat, Messages, MessagesRole
+from TaroBot.main import create_yookassa_payment
 
 load_dotenv()
 router = Router()
@@ -223,13 +224,37 @@ async def send_invoice(callback: CallbackQuery, state: FSMContext):
         return
 
     # ==================== ОПЛАТА ЧЕРЕЗ ЮKASSA ====================
-    await callback.message.answer(
-        "💳 Оплата через ЮKassa временно настраивается.\n"
-        f"Пожалуйста, свяжитесь с поддержкой: {SUPPORT_CONTACT}"
-    )
-    # =============================================================
+    try:
+        # Импортируем функцию из main (если структура позволяет, или используем относительный импорт)
 
-    await callback.answer()
+
+        pay_url, payment_id = await create_yookassa_payment(
+            amount_rub=PRICE_RUB,
+            description="Расклад Таро на 3 карты",
+            user_id=user_id
+        )
+
+        # Сохраняем payment_id в состояние пользователя
+        await state.update_data(payment_id=payment_id)
+
+        # Отправляем кнопку с ссылкой на оплату и кнопку проверки
+        pay_kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="💳 Перейти к оплате", url=pay_url)],
+            [InlineKeyboardButton(text="🔄 Проверить оплату", callback_data="check_payment")]
+        ])
+
+        await callback.message.answer(
+            f"Стоимость расклада — {PRICE_RUB} ₽.\n"
+            "Нажмите «Перейти к оплате», выберите удобный способ (МИР, СБП).\n\n"
+            "После успешной оплаты вернитесь в бота и нажмите «Проверить оплату».",
+            reply_markup=pay_kb
+        )
+    except Exception as e:
+        logging.error(f"Ошибка создания платежа: {e}")
+        await callback.message.answer(
+            "Не удалось создать платёж. Попробуйте позже или свяжитесь с поддержкой."
+        )
+    # =============================================================
 
 
 # --- ОБРАБОТЧИК УСПЕШНОЙ ОПЛАТЫ ---
