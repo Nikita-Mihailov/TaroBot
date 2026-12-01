@@ -379,7 +379,7 @@ async def process_tarot_ai(message: Message, state: FSMContext):
 
     cards_text = ""
     for card in selected_cards:
-        position = random.choice(["прямое", "перевернутое"])
+        position = random.choices(["прямое", "перевернутое"], weights=[90, 10])[0]
         meaning = card['normal'] if position == "прямое" else card['reversed']
 
         original_name = re.sub(r'[^\x00-\x7F]+', '', card['name']).strip()
